@@ -17,6 +17,7 @@ let clips = [];
  *   description: string;
  *   profile_image_url: string;
  *   offline_image_url: string;
+ *   created_at: string;
  * }} User
  */
 
@@ -47,7 +48,7 @@ let clips = [];
 function searchClips() {
   const searchBox = /** @type {HTMLInputElement | undefined} */ (document.getElementsByClassName('searchbox')[0]);
   if (searchBox) {
-    const searchText = searchBox.value;
+    const searchText = searchBox.value.trim().toLowerCase();
     const clipsPanel = document.getElementsByClassName('clipspanel')[0];
     if (clipsPanel) {
       if (searchText) {
@@ -103,29 +104,91 @@ function updateCache(username) {
 async function loadClipsFromAPI(user, token) {
   console.log('loadClipsFromAPI');
 
-  const baseUrl = `https://api.twitch.tv/helix/clips?broadcaster_id=${user.id}&first=100`;
+  // Twitch stops returning results after roughly 1000 clips for a single query,
+  // so fetch the clips in date windows (one month each) and merge the results.
+  const start = Math.max(new Date(user.created_at).getTime() || 0, CLIPS_LAUNCH_DATE);
+  const end = Date.now();
+
+  /** @type {[number, number][]} */
+  const windows = [];
+  for (let from = start; from < end;) {
+    const next = new Date(from);
+    next.setUTCMonth(next.getUTCMonth() + 1);
+    const to = Math.min(next.getTime(), end);
+    windows.push([from, to]);
+    from = to;
+  }
+
+  /** @type {Map<string, Clip>} */
+  const clipsById = new Map();
+
+  // Run a few windows at a time to stay well inside the API rate limit
+  let index = 0;
+  async function worker() {
+    while (index < windows.length) {
+      const [from, to] = windows[index++];
+      for (const clip of await loadClipsInWindow(user.id, token, from, to)) {
+        clipsById.set(clip.id, clip);
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: CONCURRENT_REQUESTS }, worker));
+
+  clips = [...clipsById.values()];
+  console.log(`Loaded ${clips.length} clips from the API`);
+  updateCache(user.login);
+  showSearchBox();
+}
+
+/** Twitch clips launched in May 2016, so there are no clips before then. */
+const CLIPS_LAUNCH_DATE = Date.UTC(2016, 4, 1);
+
+const CONCURRENT_REQUESTS = 4;
+
+/** If a window returns this many clips it may have hit the cap, so it gets split. */
+const WINDOW_SPLIT_THRESHOLD = 900;
+
+/** Windows are not split below this length. */
+const MIN_WINDOW_MS = 60 * 60 * 1000;
+
+/**
+ * Loads all the clips created in a time window, splitting the window in half
+ * when it may contain more clips than Twitch returns for one query.
+ * @param {string} userId The broadcaster ID.
+ * @param {string} token The API token.
+ * @param {number} from Start of the window (ms since epoch).
+ * @param {number} to End of the window (ms since epoch).
+ * @returns {Promise<Clip[]>}
+ */
+async function loadClipsInWindow(userId, token, from, to) {
+  const startedAt = new Date(from).toISOString();
+  const endedAt = new Date(to).toISOString();
+  const baseUrl = `https://api.twitch.tv/helix/clips?broadcaster_id=${userId}&first=100&started_at=${startedAt}&ended_at=${endedAt}`;
   let url = baseUrl;
 
-  /** @type {string | undefined} */
-  let cursor;
-
   /** @type {Clip[]} */
-  const newClips = [];
+  const windowClips = [];
 
-  // Load all the clips for the user
   while (true) {
     const result = await apiCall(url, token);
-    newClips.push(...result.data);
-    cursor = result.pagination.cursor;
-    if (!cursor) {
+    windowClips.push(...result.data);
+    const cursor = result.pagination?.cursor;
+    if (!cursor || result.data.length === 0) {
       break;
     }
     url = `${baseUrl}&after=${cursor}`;
   }
 
-  clips = newClips;
-  updateCache(user.login);
-  showSearchBox();
+  if (windowClips.length >= WINDOW_SPLIT_THRESHOLD && to - from > MIN_WINDOW_MS) {
+    const middle = Math.floor((from + to) / 2);
+    const [first, second] = await Promise.all([
+      loadClipsInWindow(userId, token, from, middle),
+      loadClipsInWindow(userId, token, middle, to),
+    ]);
+    return [...first, ...second];
+  }
+
+  return windowClips;
 }
 
 function showSearchBox() {
